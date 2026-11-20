@@ -1,0 +1,9 @@
+# torch/torchvision come with Kaggle and Colab
+lpips
+open_clip_torch
+scikit-image
+scipy
+matplotlib
+ninja
+numpy
+pillow
