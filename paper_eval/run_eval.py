@@ -109,6 +109,22 @@ def setup_custom_ops(args):
     """StyleGAN3 compiles three CUDA kernels (bias_act, upfirdn2d, filtered_lrelu) on first use and, unlike
     StyleGAN2-ADA, stops with an error if a build fails. Each kernel has a reference PyTorch implementation
     of the same operation in the same file; this makes a failed build fall back to it (slower, same maths)."""
+    import torch.utils.cpp_extension as cpp_ext
+    if not getattr(cpp_ext.load, "_registers_module", False):
+        # Newer PyTorch builds the kernel and returns it from load() but no longer makes it importable by
+        # name, so StyleGAN3's importlib.import_module(name) fails with ModuleNotFoundError even though the
+        # build worked. Registering the returned module under its name fixes that.
+        original_load = cpp_ext.load
+
+        def load_and_register(*a, **kw):
+            module = original_load(*a, **kw)
+            name = kw.get("name", a[0] if a else None)
+            if module is not None and name:
+                sys.modules[name] = module
+            return module
+        load_and_register._registers_module = True
+        cpp_ext.load = load_and_register
+
     from torch_utils.ops import bias_act, filtered_lrelu, upfirdn2d
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
