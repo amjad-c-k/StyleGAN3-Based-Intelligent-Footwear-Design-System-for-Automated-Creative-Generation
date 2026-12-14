@@ -10,11 +10,11 @@ Every number they produce goes into the paper automatically (`results/*.tex`), s
   took 5.7 s and the backward pass ran out of memory.
 - Your trained generator: `network-snapshot-007132.pkl`.
 - UT-Zappos50K images (the `ut-zap50k-images-square` folder, with `Boots/ Sandals/ Shoes/ Slippers/` inside).
-- About 100 shoe photos from Pexels (pexels.com) or Unsplash (unsplash.com), 25 per category, saved as JPG
-  or PNG in `Boots/ Sandals/ Shoes/ Slippers/` folders (at most 25 per folder are used). Pick photos that
-  show one shoe clearly and no recognisable faces. Use only these two sites: their licences allow reuse, the
-  paper's figures may show these photos, and the paper says they come from there. Keep the downloaded file
-  names; they identify each photo on the site.
+- Outside photos: none needed. `fetch_outside_photos.py` downloads up to 25 public-domain photos per category
+  from Openverse (CC0 or Public Domain Mark, so they may appear in the paper) and keeps those a CLIP ViT-L/14
+  model rates as clear product photos of that category. It writes `sources.csv` (source page and licence of
+  every photo) and `contact_sheet.png`. The notebook runs it when `MY_PHOTOS` is empty. To use your own
+  photos instead, put them in `Boots/ Sandals/ Shoes/ Slippers/` folders and set `MY_PHOTOS`.
 
 ## Steps
 
@@ -24,10 +24,13 @@ Put this `paper_eval/` folder inside your repo (next to `app.py`).
 # 0) once: libraries (Kaggle/Colab already have torch)
 pip install lpips open_clip_torch scikit-image scipy matplotlib
 
-# 1) build the test set (fixed seed, 25 per category)
+# 1) download the outside photos (about 10 minutes; skip if you use your own folders)
+python paper_eval/fetch_outside_photos.py --out outside_photos
+
+#    then build the test set (fixed seed, 25 per category)
 python paper_eval/build_testset.py \
     --utzap_root /path/to/ut-zap50k-images-square \
-    --external_root /path/to/my_shoe_photos \
+    --external_root outside_photos \
     --per_category 25 --out paper_eval/testset
 
 # 2) quick timing check on 4 images before the full run
