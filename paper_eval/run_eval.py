@@ -86,6 +86,9 @@ def parse_args():
     ap.add_argument("--nn_samples", type=int, default=500, help="Random generator samples for the nn check")
     ap.add_argument("--workers", type=int, default=2, help="Image-loading workers for the nn check")
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--ops", default="auto", choices=["auto", "ref"],
+                    help="StyleGAN3 custom CUDA kernels: auto = use them if they compile, else fall back to the "
+                         "reference PyTorch implementation of the same operations; ref = always use the reference")
     ap.add_argument("--smoke", action="store_true", help="Plumbing test with random networks; numbers are meaningless")
     return ap.parse_args()
 
@@ -98,7 +101,41 @@ def setup(args):
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.backends.cudnn.benchmark = False
+    setup_custom_ops(args)
     return torch.device(args.device)
+
+
+def setup_custom_ops(args):
+    """StyleGAN3 compiles three CUDA kernels (bias_act, upfirdn2d, filtered_lrelu) on first use and, unlike
+    StyleGAN2-ADA, stops with an error if a build fails. Each kernel has a reference PyTorch implementation
+    of the same operation in the same file; this makes a failed build fall back to it (slower, same maths)."""
+    from torch_utils.ops import bias_act, filtered_lrelu, upfirdn2d
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    used = {}
+
+    def wrap(mod, name):
+        original = mod._init
+        state = {}
+
+        def safe_init():
+            if "ok" not in state:
+                if args.ops == "ref":
+                    state["ok"] = False
+                else:
+                    try:
+                        state["ok"] = bool(original())
+                    except Exception as exc:  # noqa: BLE001  build or import failure
+                        print(f"[ops] {name}: CUDA kernel unavailable ({type(exc).__name__}); "
+                              f"using the reference PyTorch implementation")
+                        state["ok"] = False
+                used[name] = "cuda" if state["ok"] else "ref"
+                (out / "ops_info.json").write_text(json.dumps(used, indent=2))
+            return state["ok"]
+        mod._init = safe_init
+
+    for mod, name in ((bias_act, "bias_act"), (upfirdn2d, "upfirdn2d"), (filtered_lrelu, "filtered_lrelu")):
+        wrap(mod, name)
 
 
 def device_name(device):
@@ -881,6 +918,13 @@ def stage_report(args, rows):
             device_label = device_label.replace(ch, rep)
         setres("device", device_label)
     setres("steps", cfg.get("steps", args.steps))
+    oi = out / "ops_info.json"
+    if oi.exists():
+        kinds = set(json.loads(oi.read_text()).values())
+        setres("ops-impl", "its custom CUDA kernels" if kinds == {"cuda"} else
+               ("the reference PyTorch implementation of its custom operations, because the CUDA kernels "
+                "could not be compiled on the evaluation machine" if kinds == {"ref"} else
+                "a mix of custom CUDA kernels and reference PyTorch implementations"))
 
     write_text(out / "tex" / "macros.tex", "\n".join(macros))
     figure = make_qualitative_figure(args, rows, recon)
