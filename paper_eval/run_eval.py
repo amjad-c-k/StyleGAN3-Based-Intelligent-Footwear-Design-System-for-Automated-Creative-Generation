@@ -72,13 +72,16 @@ def parse_args():
     ap.add_argument("--out", default="paper_eval/results_run")
     ap.add_argument("--paper_dir", default=None, help="Paper folder; report writes results/ and figures/ into it")
     ap.add_argument("--stage", default="all",
-                    choices=["warmup", "project", "score", "vary", "time", "nn", "report", "all"])
+                    choices=["warmup", "project", "score", "vary", "varyspace", "time", "nn", "report", "all"])
     ap.add_argument("--methods", default="z07,z10,w,wplus")
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--batch", type=int, default=16, help="Images projected in parallel; lower it if the GPU runs out of memory")
     ap.add_argument("--sigmas", default="0.1,0.2,0.3,0.5")
     ap.add_argument("--k", type=int, default=8, help="Variations drawn per sigma per image")
+    ap.add_argument("--vary_methods", default="w,wplus",
+                    help="Stage varyspace: spaces whose projected codes also get noise variations, for comparison "
+                         "with the deployed Z-space variations")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0, help="Use only the first N images (quick timing run)")
     ap.add_argument("--shard", default="", help="i/n: project only every n-th image starting at i, so n "
@@ -549,6 +552,73 @@ def stage_vary(args, device, rows):
     print(f"[vary] wrote {len(records)} rows")
 
 
+def w_spread(G, device, n=10000, seed=12345):
+    """Per-dimension standard deviation of W codes from n mapped random z (psi = 1), so that noise
+    in W and W+ is scaled to that space's own spread, as unit-variance noise is in Z."""
+    import torch
+    with torch.no_grad():
+        ws = []
+        for start in range(0, n, 1000):
+            z = seeded_randn([min(1000, n - start), G.z_dim], seed + start, device)
+            ws.append(G.mapping(z, None, truncation_psi=1.0)[:, 0, :])
+        return torch.cat(ws).std(0)
+
+
+def stage_varyspace(args, device, rows):
+    """Noise variations from the W and W+ projections, measured exactly as stage vary measures the
+    deployed Z-space variations. Noise: w* + sigma * s * eps, with s the per-dimension spread of W
+    (w_spread) and eps standard normal; for W+ every layer gets its own eps."""
+    import torch
+    check_run_config(args)
+    G = load_generator(args, device)
+    res = G.img_resolution
+    scorer = Scorer(device, args.smoke)
+    out = Path(args.out)
+    sigmas = [float(s) for s in args.sigmas.split(",")]
+    spread = w_spread(G, device)
+    np.save(out / "w_spread.npy", spread.cpu().numpy())
+    records = []
+    for m_idx, method in enumerate([m for m in args.vary_methods.split(",") if m]):
+        if method not in ("w", "wplus"):
+            raise SystemExit(f"--vary_methods: only w and wplus (z07 variations come from stage vary), got {method}")
+        synth = synth_fn(G, method)
+        have = [r for r in rows if (out / "latents" / method / f"{r['image_id']}.npy").exists()]
+        print(f"[varyspace] {method}: {len(have)} images x {len(sigmas)} sigmas x {args.k} draws", flush=True)
+        for n, r in enumerate(have):
+            wstar = torch.from_numpy(np.load(out / "latents" / method / f"{r['image_id']}.npy")).to(device).unsqueeze(0)
+            x = load_target(r["path"], res).unsqueeze(0)
+            with torch.no_grad():
+                recon = synth(wstar).cpu()
+            e_x, e_r = scorer.clip_embed(x), scorer.clip_embed(recon)
+            _, c_x = scorer.classify(e_x)
+            _, c_r = scorer.classify(e_r)
+            for s_idx, sigma in enumerate(sigmas):
+                eps = torch.cat([seeded_randn([1] + list(wstar.shape[1:]),
+                                              args.seed * 1_000_003 + r["index"] * 1009 + s_idx * 101 + k
+                                              + (m_idx + 1) * 7_000_003, device)
+                                 for k in range(args.k)])
+                with torch.no_grad():
+                    imgs = synth(wstar.repeat(args.k, *[1] * (wstar.dim() - 1)) + sigma * spread * eps).cpu()
+                save_png(to_uint8(imgs[:1])[0], out / "var_spaces" / method / f"sigma{sigma:g}" / f"{r['image_id']}.png")
+                e_v = scorer.clip_embed(imgs)
+                _, c_v = scorer.classify(e_v)
+                to_recon = scorer.lpips(imgs, recon.repeat(args.k, 1, 1, 1))
+                to_input = scorer.lpips(imgs, x.repeat(args.k, 1, 1, 1))
+                ii, jj = np.triu_indices(args.k, 1)
+                pair = scorer.lpips(imgs[ii], imgs[jj]) if len(ii) else np.array([np.nan])
+                records.append(dict(
+                    image_id=r["image_id"], set=r["set"], category=r["category"], method=method, sigma=sigma, k=args.k,
+                    lpips_to_recon=float(to_recon.mean()), lpips_to_input=float(to_input.mean()),
+                    diversity=float(pair.mean()),
+                    coarse_kept_vs_recon=float(np.mean([c == c_r[0] for c in c_v])),
+                    coarse_kept_vs_input=float(np.mean([c == c_x[0] for c in c_v])),
+                    clip_sim_to_input=float((e_v @ e_x.T).mean().cpu())))
+            if (n + 1) % 20 == 0 or n + 1 == len(have):
+                print(f"  {method}: {n + 1}/{len(have)} images", flush=True)
+    write_csv(out / "per_image_var_spaces.csv", records)
+    print(f"[varyspace] wrote {len(records)} rows", flush=True)
+
+
 # ----------------------------------------------------------------------------- timing
 
 def stage_time(args, device, rows):
@@ -707,6 +777,27 @@ def stage_nn(args, device, rows):
     print(f"[nn] wrote {len(records)} rows to {nn_dir / 'nn.csv'}")
 
 
+def label_font(size):
+    """A TrueType font with Greek letters (psi, sigma). Pillow's fallback font has none, and
+    'DejaVuSans.ttf' is not on Pillow's search path everywhere (it was missing on Kaggle), so try
+    the copy that ships with matplotlib first."""
+    candidates = []
+    try:
+        import matplotlib
+        candidates.append(str(Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"))
+    except ImportError:
+        pass
+    candidates += ["DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                   "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+    for c in candidates:
+        try:
+            return ImageFont.truetype(c, size)
+        except OSError:
+            continue
+    print("[report] warning: no TrueType font found; Greek letters in figure labels may not render")
+    return ImageFont.load_default()
+
+
 def make_nn_figure(nn_dir, records, root, n_pairs=6):
     """Rule-based: the variations with the highest similarity to a dataset image (own input
     excluded), each beside that dataset image."""
@@ -721,10 +812,7 @@ def make_nn_figure(nn_dir, records, root, n_pairs=6):
     H = nrows * (cell + head + pad) + pad
     canvas = Image.new("RGB", (W, H), "white")
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("DejaVuSans.ttf", 13)
-    except OSError:
-        font = ImageFont.load_default()
+    font = label_font(13)
     for k, r in enumerate(pool):
         row, col = divmod(k, per_row)
         x0 = pad + col * (2 * cell + pad + gap)
@@ -982,6 +1070,7 @@ def stage_report(args, rows):
         setres("var-k", var[0]["k"])
         setres("var-n", len({r["image_id"] for r in var}))
     sigma_fig = make_sigma_plot(out, var, sets) if var else None
+    report_var_spaces(out, var, rows, sets, setres)
 
     # Nearest-training-image check.
     nn_lines = report_nn(out, setres, sigmas_present)
@@ -1014,6 +1103,11 @@ def stage_report(args, rows):
                 "could not be compiled on the evaluation machine" if kinds == {"ref"} else
                 "a mix of custom CUDA kernels and reference PyTorch implementations"))
 
+    report_background(out, rows, recon, setres)
+    if args.utzap_root and (out / "nn" / "nn.csv").exists():
+        # Rebuilt here so a resumed run gets the current figure code without redoing the nn stage.
+        make_nn_figure(out / "nn", read_csv(out / "nn" / "nn.csv"), Path(args.utzap_root))
+
     write_text(out / "tex" / "macros.tex", "\n".join(macros))
     figure = make_qualitative_figure(args, rows, recon)
     samples_fig = make_samples_grid(out)
@@ -1032,7 +1126,8 @@ def stage_report(args, rows):
         extra = [figure, figure.with_suffix(".txt") if figure else None,
                  sigma_fig, sigma_fig.with_suffix(".png") if sigma_fig else None,
                  out / "nn" / "nn_pairs.png", out / "nn" / "nn_pairs.txt",
-                 samples_fig, samples_fig.with_suffix(".txt") if samples_fig else None]
+                 samples_fig, samples_fig.with_suffix(".txt") if samples_fig else None,
+                 out / "figures" / "var_spaces.pdf", out / "figures" / "var_spaces.png"]
         for f in extra:
             if f and Path(f).exists():
                 name = Path(f).name.replace("qualitative_eval.txt", "qualitative_eval_ids.txt")
@@ -1079,6 +1174,94 @@ def paired_tests(recon, sets, methods, setres):
     if lines:
         lines = lines[:-1]
     return lines
+
+
+SPACE_ORDER = ["z07", "w", "wplus"]
+
+
+def report_var_spaces(out, var, rows, sets, setres):
+    """Table and figure comparing noise variations from the Z (deployed), W and W+ projections, on the
+    images that all three cover. Pooled over both test sets in the table; one panel per set in the figure."""
+    other = read_csv(out / "per_image_var_spaces.csv")
+    if not other or not var:
+        return
+    allv = [dict(r, method="z07") for r in var] + other
+    ids = None
+    for m in SPACE_ORDER:
+        got = {r["image_id"] for r in allv if r["method"] == m}
+        ids = got if ids is None else ids & got
+    allv = [r for r in allv if r["image_id"] in ids and r["method"] in SPACE_ORDER]
+    methods = [m for m in SPACE_ORDER if any(r["method"] == m for r in allv)]
+    sigmas = sorted({float(r["sigma"]) for r in allv})
+    setres("vs-n", len(ids))
+    lines = []
+    for m in methods:
+        first = True
+        for sigma in sigmas:
+            sel = [r for r in allv if r["method"] == m and float(r["sigma"]) == sigma]
+            if not sel:
+                continue
+            vals = [fmt(mean(sel, "lpips_to_recon"), 3), fmt(mean(sel, "diversity"), 3),
+                    pct(mean(sel, "coarse_kept_vs_recon")), pct(mean(sel, "coarse_kept_vs_input"))]
+            lines.append(" & ".join([METHOD_LABELS[m] if first else "", f"{sigma:g}"] + vals) + r" \\")
+            first = False
+            for name, v in zip(["torecon", "div", "keep", "keepin"], vals):
+                setres(f"vs-{name}-{m}-{sigma:g}", v)
+        lines.append(r"\midrule")
+    if lines:
+        lines = lines[:-1]
+    write_text(out / "tex" / "table_var_spaces.tex", "\n".join(lines))
+    make_spaces_plot(out, allv, sets, methods, sigmas)
+
+
+def make_spaces_plot(out, allv, sets, methods, sigmas):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib import font_manager
+    except ImportError:
+        print("[report] matplotlib not installed: space comparison plot skipped")
+        return
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    family = next((f for f in ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"] if f in names), "sans-serif")
+    plt.rcParams.update({"font.family": family, "font.size": 8, "axes.linewidth": 0.6,
+                         "pdf.fonttype": 42, "ps.fonttype": 42})
+    # Categorical slots 1-3 of the validated palette (all-pairs CVD safe); markers repeat the identity.
+    style = {"z07": ("#2a78d6", "o"), "w": ("#eb6834", "s"), "wplus": ("#1baf7a", "^")}
+    plain = {"z07": "Z, ψ=0.7 (deployed)", "w": "W", "wplus": "W+"}
+    fig, axes = plt.subplots(1, len(sets), figsize=(3.4 * len(sets), 2.7), sharey=True, squeeze=False)
+    for ax, s in zip(axes[0], sets):
+        for m in methods:
+            pts = []
+            for sigma in sigmas:
+                sel = [r for r in allv if r["set"] == s and r["method"] == m and float(r["sigma"]) == sigma]
+                if sel:
+                    pts.append((sigma, mean(sel, "lpips_to_recon"), mean(sel, "diversity")))
+            if not pts:
+                continue
+            color, marker = style[m]
+            ax.plot([p[1] for p in pts], [p[2] for p in pts], "-", marker=marker, color=color, lw=1.5, ms=6,
+                    markeredgecolor="white", markeredgewidth=1.0, label=plain[m], zorder=3)
+            if m == "z07":  # points run in sigma order along every line; the caption says so
+                for sigma, x, y in (pts[0], pts[-1]):
+                    ax.annotate(f"σ={sigma:g}", (x, y), textcoords="offset points", xytext=(-6, 6),
+                                ha="right", fontsize=7, color="#52514e")
+        ax.set_title(SET_LABELS[s], fontsize=8, color="#0b0b0b")
+        ax.set_xlabel("LPIPS to the reconstruction (lower = closer)")
+        ax.grid(True, color="#e6e5e0", lw=0.5)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(colors="#52514e", labelcolor="#0b0b0b", width=0.6)
+    axes[0][0].set_ylabel("Pairwise LPIPS among draws\n(higher = more diverse)")
+    axes[0][0].legend(frameon=False, loc="upper left")
+    fig.tight_layout()
+    path = out / "figures" / "var_spaces.pdf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+    fig.savefig(path.with_suffix(".png"), dpi=300)
+    plt.close(fig)
 
 
 def make_sigma_plot(out, var, sets):
@@ -1195,9 +1378,64 @@ def write_text(path, text):
     Path(path).write_text(text + "\n")
 
 
+BG_BORDER, BG_WHITE, BG_SPLIT = 10, 225, 0.9
+
+
+def border_white_fraction(path):
+    """Share of pixels in a 10-pixel border of the 128x128 input whose three channels are all at
+    least 225: about 1 for catalog-style photos on white, lower for scenes."""
+    img = np.asarray(Image.open(path).convert("RGB").resize((128, 128), Image.BILINEAR)).astype(np.int16)
+    b = BG_BORDER
+    mask = np.ones((128, 128), bool)
+    mask[b:-b, b:-b] = False
+    return float((img[mask].min(axis=1) >= BG_WHITE).mean())
+
+
+def report_background(out, rows, recon, setres):
+    """Fidelity of the deployed and W+ projections split by how white the input's border is.
+    Threshold-free check: Spearman correlation between border whiteness and deployed LPIPS."""
+    from scipy.stats import spearmanr
+    bg = {}
+    for r in rows:
+        if Path(r["path"]).exists():
+            bg[r["image_id"]] = border_white_fraction(r["path"])
+    if not bg:
+        return
+    write_csv(out / "per_image_background.csv",
+              [dict(image_id=k, border_white=v) for k, v in sorted(bg.items())])
+    rec = {(r["image_id"], r["method"]): r for r in recon}
+    set_of = {r["image_id"]: r["set"] for r in rows}
+    groups = [("Catalog", lambda i: set_of[i] == "utz", "utz"),
+              ("Outside, white border", lambda i: set_of[i] == "ext" and bg[i] >= BG_SPLIT, "ext-white"),
+              ("Outside, other border", lambda i: set_of[i] == "ext" and bg[i] < BG_SPLIT, "ext-other")]
+    lines = []
+    for label, keep, key in groups:
+        ids = [i for i in bg if keep(i)]
+        setres(f"bg-n-{key}", len(ids))
+        vals = []
+        for m, metric, f in [("z07", "lpips", 3), ("wplus", "lpips", 3), ("z07", "coarse_agree", None),
+                             ("wplus", "coarse_agree", None)]:
+            sel = [rec[(i, m)] for i in ids if (i, m) in rec]
+            v = mean(sel, metric)
+            vals.append(fmt(v, f) if f else pct(v))
+            setres(f"bg-{metric.replace('_', '')}-{m}-{key}", vals[-1])
+        lines.append(" & ".join([label, str(len(ids))] + vals) + r" \\")
+    write_text(out / "tex" / "table_background.tex", "\n".join(lines))
+    ext = [i for i in bg if set_of[i] == "ext" and (i, "z07") in rec]
+    if len(ext) > 3:
+        rho, p = spearmanr([bg[i] for i in ext], [float(rec[(i, "z07")]["lpips"]) for i in ext])
+        ok = rho == rho
+        setres("bg-rho-ext", f"{rho:.2f}".replace("-", "$-$") if ok else "--")
+        setres("bg-p-ext", ("$<$0.001" if p < 0.001 else f"{p:.3f}") if ok else "--")
+    utz = [bg[i] for i in bg if set_of[i] == "utz"]
+    if utz:
+        setres("bg-white-utz", pct(float(np.mean([v >= BG_SPLIT for v in utz]))))
+    setres("bg-split", f"{BG_SPLIT:g}")
+
+
 def make_qualitative_figure(args, rows, recon):
-    """Rows chosen by a fixed rule, not by hand: for each category, the image with the median
-    deployed-projection LPIPS (outside photos preferred), then the two worst images overall."""
+    """Rows chosen by a fixed rule, not by hand: for each category, the catalog image and the outside
+    photograph with the median deployed-projection LPIPS within that category and set."""
     out = Path(args.out)
     z = [r for r in recon if r["method"] == "z07"]
     if not z:
@@ -1205,16 +1443,10 @@ def make_qualitative_figure(args, rows, recon):
     by_id = {r["image_id"]: r for r in rows}
     picked = []
     for c in CATEGORIES:
-        pool = [r for r in z if r["category"] == c and r["set"] == "ext"] or [r for r in z if r["category"] == c]
-        if pool:
-            pool.sort(key=lambda r: float(r["lpips"]))
-            picked.append(pool[len(pool) // 2]["image_id"])
-    worst = sorted(z, key=lambda r: float(r["lpips"]), reverse=True)
-    for r in worst:
-        if len(picked) >= len(CATEGORIES) + 2:
-            break
-        if r["image_id"] not in picked:
-            picked.append(r["image_id"])
+        for st in ("utz", "ext"):
+            pool = sorted([r for r in z if r["category"] == c and r["set"] == st], key=lambda r: float(r["lpips"]))
+            if pool:
+                picked.append(pool[len(pool) // 2]["image_id"])
     sigmas = [float(s) for s in args.sigmas.split(",")]
     cols = [("Input", lambda i: by_id[i]["path"]),
             (u"Z, ψ=0.7", lambda i: out / "recon" / "z07" / f"{i}.png")]
@@ -1222,28 +1454,30 @@ def make_qualitative_figure(args, rows, recon):
         cols.append(("W+", lambda i: out / "recon" / "wplus" / f"{i}.png"))
     for s in sigmas:
         cols.append((u"σ=" + f"{s:g}", lambda i, s=s: out / "var" / f"sigma{s:g}" / f"{i}.png"))
-    cell, pad, head = 128, 6, 26
-    W = len(cols) * (cell + pad) + pad
+    cell, pad, head, left = 128, 6, 26, 92
+    W = left + len(cols) * (cell + pad) + pad
     H = head + len(picked) * (cell + pad) + pad
     canvas = Image.new("RGB", (W, H), "white")
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("DejaVuSans.ttf", 15)
-    except OSError:
-        font = ImageFont.load_default()
+    font = label_font(15)
     for j, (name, _) in enumerate(cols):
-        draw.text((pad + j * (cell + pad) + 4, 5), name, fill=(0, 0, 0), font=font)
+        draw.text((left + pad + j * (cell + pad) + 4, 5), name, fill=(0, 0, 0), font=font)
+    set_name = {"utz": "Catalog", "ext": "Outside"}
     for i, image_id in enumerate(picked):
+        y = head + i * (cell + pad)
+        draw.text((pad, y + cell // 2 - 18), set_name.get(by_id[image_id]["set"], ""), fill=(0, 0, 0), font=font)
+        draw.text((pad, y + cell // 2 + 2), by_id[image_id]["category"], fill=(82, 81, 78), font=font)
         for j, (_, path_of) in enumerate(cols):
             p = Path(path_of(image_id))
             if p.exists():
                 img = Image.open(p).convert("RGB").resize((cell, cell))
-                canvas.paste(img, (pad + j * (cell + pad), head + i * (cell + pad)))
+                canvas.paste(img, (left + pad + j * (cell + pad), y))
     path = out / "figures" / "qualitative_eval.png"
     path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(path)
     path.with_suffix(".txt").write_text(
-        "Rows (top to bottom), chosen by rule: median-LPIPS image per category, then two worst overall\n"
+        "Rows (top to bottom), chosen by rule: per category, the median-LPIPS catalog image, then the median-LPIPS "
+        "outside photograph\n"
         + "\n".join(f"{k}: {iid} ({by_id[iid]['set']}, {by_id[iid]['category']})" for k, iid in enumerate(picked)) + "\n")
     return path
 
@@ -1265,6 +1499,8 @@ def main():
             stage_project(args, device, rows)
         elif st == "vary":
             stage_vary(args, device, rows)
+        elif st == "varyspace":
+            stage_varyspace(args, device, rows)
         elif st == "time":
             stage_time(args, device, rows)
         elif st == "nn":
