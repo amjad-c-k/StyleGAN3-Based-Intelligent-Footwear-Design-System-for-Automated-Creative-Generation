@@ -62,9 +62,19 @@ interpretation that should be written after you see the numbers.
 ## Order of work if GPU time is short
 
 Run `z07` (the deployed method) first, then `wplus`, then `w` and `z10`. The paper's tables print `--`
-for any variant you skip. The `nn` stage needs only a few minutes (it embeds the 50,025 dataset images once
-with CLIP). Step 2 tells you the seconds per image; multiply by the number of images and
-variants to plan sessions (Kaggle stops a session after 12 hours).
+for any variant you skip, and the report leaves out any variant not finished for every image. The `nn`
+stage needs only a few minutes (it embeds the 50,025 dataset images once with CLIP).
+
+Measured on a Kaggle Tesla T4: about 138 s per image at batch 16 (1,000 steps). All four variants on
+161 images are 644 projections, about 25 GPU hours, so the work is split between GPUs and runs:
+
+- `--stage warmup` builds the CUDA kernels once, so parallel processes do not compile at the same time.
+- `--shard i/n` makes a process project only every n-th image (run one per GPU with
+  `CUDA_VISIBLE_DEVICES=i`); afterwards `--stage score` scores everything and merges the timing files.
+- `--hours H` stops a process before a batch that would end after H hours, so a 12-hour session always
+  finishes cleanly; rerunning continues where it stopped.
+
+`run_on_kaggle_or_colab.ipynb` does all of this for a Kaggle background run (Save & Run All) on GPU T4 x2.
 
 ## If something goes wrong
 

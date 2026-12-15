@@ -71,7 +71,8 @@ def parse_args():
     ap.add_argument("--manifest", default="paper_eval/testset/manifest.csv")
     ap.add_argument("--out", default="paper_eval/results_run")
     ap.add_argument("--paper_dir", default=None, help="Paper folder; report writes results/ and figures/ into it")
-    ap.add_argument("--stage", default="all", choices=["project", "vary", "time", "nn", "report", "all"])
+    ap.add_argument("--stage", default="all",
+                    choices=["warmup", "project", "score", "vary", "time", "nn", "report", "all"])
     ap.add_argument("--methods", default="z07,z10,w,wplus")
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--lr", type=float, default=0.01)
@@ -80,6 +81,10 @@ def parse_args():
     ap.add_argument("--k", type=int, default=8, help="Variations drawn per sigma per image")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0, help="Use only the first N images (quick timing run)")
+    ap.add_argument("--shard", default="", help="i/n: project only every n-th image starting at i, so n "
+                    "processes (one per GPU) can share the work; then run --stage score once")
+    ap.add_argument("--hours", type=float, default=0,
+                    help="Projection time budget; no new batch is started if it would end after it (0 = none)")
     ap.add_argument("--time_single", type=int, default=3, help="Images timed at batch size 1")
     ap.add_argument("--utzap_root", default=None,
                     help="UT-Zappos50K image folder, for the nearest-training-image check (stage nn)")
@@ -373,12 +378,24 @@ def stage_project(args, device, rows):
         p.requires_grad_(False)
     out = Path(args.out)
     timing = {}
+    shard_i, shard_n = 0, 1
+    if args.shard:
+        shard_i, shard_n = (int(v) for v in args.shard.split("/"))
+    mine = [r for j, r in enumerate(rows) if j % shard_n == shard_i]
+    t_start, last_batch, out_of_time = time.time(), 0.0, False
     for method in [m for m in args.methods.split(",") if m]:
-        todo = [r for r in rows if not (out / "latents" / method / f"{r['image_id']}.npy").exists()]
-        print(f"[project] {method}: {len(todo)} of {len(rows)} images to do")
+        if out_of_time:
+            break
+        todo = [r for r in mine if not (out / "latents" / method / f"{r['image_id']}.npy").exists()]
+        print(f"[project] {method}: {len(todo)} of {len(mine)} images to do", flush=True)
         spent, done = 0.0, 0
         for start in range(0, len(todo), args.batch):
             chunk = todo[start: start + args.batch]
+            # A short last batch takes about as long per step as a full one.
+            if args.hours and time.time() - t_start + last_batch > args.hours * 3600:
+                print(f"[project] time budget of {args.hours} h reached; stopping before the next batch", flush=True)
+                out_of_time = True
+                break
             targets = torch.stack([load_target(r["path"], res) for r in chunk]).to(device)
             if device.type == "cuda":
                 torch.cuda.synchronize()
@@ -387,6 +404,7 @@ def stage_project(args, device, rows):
             if device.type == "cuda":
                 torch.cuda.synchronize()
             spent += time.time() - t0
+            last_batch = max(last_batch, time.time() - t0)
             done += len(chunk)
             for r, lat, img, l in zip(chunk, latent.cpu().numpy(), to_uint8(recon), loss):
                 save_png(img, out / "recon" / method / f"{r['image_id']}.png")
@@ -394,16 +412,64 @@ def stage_project(args, device, rows):
                 np.save(out / "latents" / method / f"{r['image_id']}.npy", lat)
                 with open(out / "latents" / method / f"{r['image_id']}.loss", "w") as f:
                     f.write(f"{float(l):.6f}")
-            print(f"  {done}/{len(todo)} done, {spent / done:.1f} s per image (batched)")
+            print(f"  {method}: {done}/{len(todo)} done, {spent / done:.1f} s per image (batched)", flush=True)
         if done:
             timing[method] = dict(images=done, batch=args.batch, seconds_per_image_batched=spent / done)
     if timing:
-        tf = out / "timing_batched.json"
+        tf = out / (f"timing_batched_shard{shard_i}of{shard_n}.json" if args.shard else "timing_batched.json")
         old = json.loads(tf.read_text()) if tf.exists() else {}
-        old.update(timing)
+        for m, t in timing.items():
+            if m in old:  # a resumed run: pool with the earlier part
+                n = old[m]["images"] + t["images"]
+                t = dict(images=n, batch=t["batch"], seconds_per_image_batched=(
+                    old[m]["seconds_per_image_batched"] * old[m]["images"] + t["seconds_per_image_batched"] * t["images"]) / n)
+            old[m] = t
         old["device"] = device_name(device)
         tf.write_text(json.dumps(old, indent=2))
+    if args.shard:
+        print("[project] shard finished; run --stage score once all shards are done", flush=True)
+    else:
+        score_reconstructions(args, device, rows, G)
+
+
+def stage_warmup(args, device, rows):
+    """Builds StyleGAN3's CUDA kernels once (two short steps on one image, nothing saved), so that
+    processes started afterwards on other GPUs reuse the build instead of compiling at the same time."""
+    import copy
+    import lpips
+    G = load_generator(args, device)
+    lpips_vgg = lpips.LPIPS(net="vgg", pnet_rand=args.smoke, verbose=False).to(device).eval()
+    a = copy.copy(args)
+    a.steps = 2
+    project(G, lpips_vgg, load_target(rows[0]["path"], G.img_resolution).unsqueeze(0).to(device), "z07",
+            [rows[0]["index"]], a, device)
+    print("[warmup] kernels ready", flush=True)
+
+
+def stage_score(args, device, rows):
+    """Scores every reconstruction on disk and merges the per-shard timing files."""
+    out = Path(args.out)
+    shards = sorted(out.glob("timing_batched_shard*.json"))
+    if shards:
+        merged, tf = {}, out / "timing_batched.json"
+        for f in shards:
+            t = json.loads(f.read_text())
+            merged["device"] = t.get("device")
+            for m, v in t.items():
+                if m == "device":
+                    continue
+                if m in merged:
+                    n = merged[m]["images"] + v["images"]
+                    v = dict(images=n, batch=v["batch"], seconds_per_image_batched=(
+                        merged[m]["seconds_per_image_batched"] * merged[m]["images"]
+                        + v["seconds_per_image_batched"] * v["images"]) / n)
+                merged[m] = v
+        tf.write_text(json.dumps(merged, indent=2))
+    G = load_generator(args, device)
     score_reconstructions(args, device, rows, G)
+    for m in ALL_METHODS:
+        n = sum((out / "latents" / m / f"{r['image_id']}.npy").exists() for r in rows)
+        print(f"[score] {m}: {n} of {len(rows)} images projected", flush=True)
 
 
 def score_reconstructions(args, device, rows, G):
@@ -794,7 +860,13 @@ def stage_report(args, rows):
     if sel:
         setres("clipacc-all", pct(mean(sel, "coarse_in_label_match")))
 
-    methods = [m for m in ALL_METHODS if any(r["method"] == m for r in recon)]
+    ids = {r["image_id"] for r in rows}
+    complete = [m for m in ALL_METHODS if {r["image_id"] for r in recon if r["method"] == m} >= ids]
+    for m in ALL_METHODS:
+        if m not in complete and any(r["method"] == m for r in recon):
+            print(f"[report] {m} is not finished for every image; left out of the tables")
+    recon = [r for r in recon if r["method"] in complete]
+    methods = complete
 
     # Table: reconstruction fidelity by set and projection space.
     metrics = [("lpips", 3, min), ("psnr", 1, max), ("ssim", 3, max), ("clip_sim", 3, max),
@@ -1185,7 +1257,11 @@ def main():
     print(f"{len(rows)} images, device {device_name(device)}{'  [SMOKE TEST]' if args.smoke else ''}")
     stages = ["project", "vary", "time", "nn", "report"] if args.stage == "all" else [args.stage]
     for st in stages:
-        if st == "project":
+        if st == "warmup":
+            stage_warmup(args, device, rows)
+        elif st == "score":
+            stage_score(args, device, rows)
+        elif st == "project":
             stage_project(args, device, rows)
         elif st == "vary":
             stage_vary(args, device, rows)
